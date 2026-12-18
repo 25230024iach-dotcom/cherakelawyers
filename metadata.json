@@ -1,0 +1,6 @@
+{
+  "name": "Legal Billing",
+  "description": "Minimal black and white legal billing application.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
