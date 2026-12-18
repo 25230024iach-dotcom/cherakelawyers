@@ -37,11 +37,13 @@ import {
   getTodayISODate,
   getUnbilledEntries,
   isColourDisbursementType,
+  isExplicitFlatFeeEntry,
   matchDescriptionSuggestions,
   parseNonNegativeNumberInput,
   parseRateInput,
   PAYMENT_TERM_OPTIONS,
   PRINTING_SUB_OPTIONS,
+  recalculateTimeSheetEntriesByRate,
   roundMoney,
   SCANNED_SUB_OPTION,
   splitEntriesChronologically,
@@ -415,6 +417,51 @@ export function BillingFileDetail({
   const [tsFlatAmount, setTsFlatAmount] = useState('');
   const [tsDescription, setTsDescription] = useState('');
 
+  // Time Sheet Entries section bulk rate edit state
+  const [tsSectionRate, setTsSectionRate] = useState(() => file.fixedUnitRate.toFixed(2));
+  const [savingSectionRate, setSavingSectionRate] = useState(false);
+  const [sectionRateError, setSectionRateError] = useState<string | null>(null);
+  const isEditingSectionRateRef = useRef(false);
+  const sectionRateTimerRef = useRef<number | null>(null);
+  const sectionRateSeqRef = useRef(0);
+  const latestPendingRateRef = useRef<number | null>(null);
+  const latestFileRef = useRef(file);
+  latestFileRef.current = file;
+
+  useEffect(() => {
+    setTsSectionRate(file.fixedUnitRate.toFixed(2));
+    setSectionRateError(null);
+    latestPendingRateRef.current = null;
+    if (sectionRateTimerRef.current !== null) {
+      window.clearTimeout(sectionRateTimerRef.current);
+      sectionRateTimerRef.current = null;
+    }
+  }, [file.id]);
+
+  useEffect(() => {
+    if (!isEditingSectionRateRef.current && latestPendingRateRef.current === null) {
+      setTsSectionRate(file.fixedUnitRate.toFixed(2));
+    }
+  }, [file.fixedUnitRate]);
+
+  useEffect(() => {
+    return () => {
+      if (sectionRateTimerRef.current !== null) {
+        window.clearTimeout(sectionRateTimerRef.current);
+        sectionRateTimerRef.current = null;
+      }
+      if (latestPendingRateRef.current !== null) {
+        const pendingRate = latestPendingRateRef.current;
+        const targetFileId = latestFileRef.current.id;
+        latestPendingRateRef.current = null;
+        void updateBillingFile(targetFileId, {
+          fixedUnitRate: pendingRate,
+          recalculateTimeSheetEntries: true,
+        }).catch(() => undefined);
+      }
+    };
+  }, []);
+
   // Option B: Disbursement Entry form state
   const [dispDate, setDispDate] = useState(getTodayISODate);
   const [dispUnits, setDispUnits] = useState('1');
@@ -639,6 +686,90 @@ export function BillingFileDetail({
     } finally {
       matterLockRef.current = false;
       setSavingMatter(false);
+    }
+  };
+
+  const persistSectionRate = async (targetRate: number) => {
+    const roundedRate = roundMoney(targetRate);
+    const seq = ++sectionRateSeqRef.current;
+    const targetFileId = latestFileRef.current.id;
+    setSavingSectionRate(true);
+    setSectionRateError(null);
+    try {
+      const updated = await updateBillingFile(targetFileId, {
+        fixedUnitRate: roundedRate,
+        recalculateTimeSheetEntries: true,
+      });
+      if (seq === sectionRateSeqRef.current && latestFileRef.current.id === targetFileId) {
+        latestPendingRateRef.current = null;
+        onFileUpdated(updated);
+      }
+    } catch (err) {
+      if (seq === sectionRateSeqRef.current) {
+        setSectionRateError(
+          err instanceof Error ? err.message : 'Unable to save recalculated timesheet rate.'
+        );
+      }
+    } finally {
+      if (seq === sectionRateSeqRef.current) {
+        setSavingSectionRate(false);
+      }
+    }
+  };
+
+  const handleSectionRateChange = (rawValue: string) => {
+    setTsSectionRate(rawValue);
+    setSectionRateError(null);
+    const parsed = parseNonNegativeNumberInput(rawValue);
+    if (parsed === null) {
+      if (sectionRateTimerRef.current !== null) {
+        window.clearTimeout(sectionRateTimerRef.current);
+        sectionRateTimerRef.current = null;
+      }
+      latestPendingRateRef.current = null;
+      if (rawValue.trim() !== '') {
+        setSectionRateError('Rate must be a valid non-negative number.');
+      }
+      return;
+    }
+
+    const roundedRate = roundMoney(parsed);
+    latestPendingRateRef.current = roundedRate;
+    const recalculatedEntries = recalculateTimeSheetEntriesByRate(file.entries, roundedRate);
+    onFileUpdated({
+      ...file,
+      fixedUnitRate: roundedRate,
+      entries: recalculatedEntries,
+    });
+
+    if (sectionRateTimerRef.current !== null) {
+      window.clearTimeout(sectionRateTimerRef.current);
+    }
+    sectionRateTimerRef.current = window.setTimeout(() => {
+      sectionRateTimerRef.current = null;
+      if (latestPendingRateRef.current !== null) {
+        void persistSectionRate(latestPendingRateRef.current);
+      }
+    }, 300);
+  };
+
+  const flushSectionRateSave = () => {
+    isEditingSectionRateRef.current = false;
+    if (sectionRateTimerRef.current !== null) {
+      window.clearTimeout(sectionRateTimerRef.current);
+      sectionRateTimerRef.current = null;
+    }
+    const parsed = parseNonNegativeNumberInput(tsSectionRate);
+    if (parsed === null) {
+      setTsSectionRate(file.fixedUnitRate.toFixed(2));
+      setSectionRateError(null);
+      latestPendingRateRef.current = null;
+      return;
+    }
+    const roundedRate = roundMoney(parsed);
+    setTsSectionRate(roundedRate.toFixed(2));
+    if (latestPendingRateRef.current !== null) {
+      void persistSectionRate(roundedRate);
     }
   };
 
@@ -926,6 +1057,10 @@ export function BillingFileDetail({
         description: validated.description,
         amount,
         unitRate: validated.rate,
+        isFlatFee:
+          editingEntry.entryType === 'timesheet'
+            ? validated.units === 0 && amount > 0
+            : editingEntry.isFlatFee,
         receiptRef: editingEntry.entryType === 'disbursement' ? editReceiptRef.trim() : '',
       });
       onEntryUpdated(file.id, updated);
@@ -2010,6 +2145,9 @@ export function BillingFileDetail({
         <ErrorBoundary title="Unable to render entry lists." resetKey={file.id}>
         <div className="lg:col-span-5 space-y-5">
           {/* Time Sheet Entries (Chronological by Date) */}
+          {(() => {
+            const flatFeeCount = timeSheetEntries.filter(isExplicitFlatFeeEntry).length;
+            return (
           <section aria-labelledby="timesheet-entries-heading" className="border border-border bg-surface p-4 sm:p-5 space-y-3 cursor-card">
             <div className="pb-3 border-b border-border space-y-2">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -2020,21 +2158,66 @@ export function BillingFileDetail({
                   <span className="text-muted font-medium">Subtotal:</span> {formatPGK(timeSheetTotal)}
                 </div>
               </div>
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor="ts-sort-order" className="text-xs sm:text-sm font-medium text-muted">
-                  Date Order
-                </label>
-                <select
-                  id="ts-sort-order"
-                  aria-label="Time sheet date sort order"
-                  value={effectiveTsSortOrder}
-                  onChange={(e) => setEffectiveTsSortOrder(e.target.value as DateSortOrder)}
-                  className="border border-border bg-input text-ink px-2.5 py-1.5 text-xs sm:text-sm font-medium focus:outline-2 focus:outline-accent"
-                >
-                  <option value="asc">Ascending (Oldest First)</option>
-                  <option value="desc">Descending (Newest First)</option>
-                </select>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <label htmlFor="ts-bulk-rate" className="text-xs sm:text-sm font-medium text-muted whitespace-nowrap">
+                    Rate (PGK / K)
+                  </label>
+                  <input
+                    id="ts-bulk-rate"
+                    data-testid="timesheet-section-rate-input"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    aria-label="Time sheet unit rate (PGK / K)"
+                    value={tsSectionRate}
+                    onFocus={() => {
+                      isEditingSectionRateRef.current = true;
+                    }}
+                    onChange={(e) => handleSectionRateChange(e.target.value)}
+                    onBlur={flushSectionRateSave}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        flushSectionRateSave();
+                      }
+                    }}
+                    className="w-24 border border-border bg-input text-ink px-2 py-1 text-xs sm:text-sm font-medium tabular-nums focus:outline-2 focus:outline-accent"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="ts-sort-order" className="text-xs sm:text-sm font-medium text-muted">
+                    Date Order
+                  </label>
+                  <select
+                    id="ts-sort-order"
+                    aria-label="Time sheet date sort order"
+                    value={effectiveTsSortOrder}
+                    onChange={(e) => setEffectiveTsSortOrder(e.target.value as DateSortOrder)}
+                    className="border border-border bg-input text-ink px-2.5 py-1.5 text-xs sm:text-sm font-medium focus:outline-2 focus:outline-accent"
+                  >
+                    <option value="asc">Ascending (Oldest First)</option>
+                    <option value="desc">Descending (Newest First)</option>
+                  </select>
+                </div>
               </div>
+              {(flatFeeCount > 0 || sectionRateError || savingSectionRate) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+                  {flatFeeCount > 0 && (
+                    <span data-testid="timesheet-flat-fee-note">
+                      Flat-fee {flatFeeCount === 1 ? 'entry' : 'entries'} excluded &amp; preserved ({flatFeeCount})
+                    </span>
+                  )}
+                  {(sectionRateError || savingSectionRate) && (
+                    <span
+                      role={sectionRateError ? 'alert' : 'status'}
+                      className={sectionRateError ? 'text-ink font-medium' : ''}
+                    >
+                      {sectionRateError || 'Saving rate...'}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {timeSheetEntries.length === 0 ? (
@@ -2064,6 +2247,7 @@ export function BillingFileDetail({
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                       <span className="tabular-nums">
                         {entry.units} units
+                        {entry.isFlatFee ? ' · Flat Fee' : ''}
                         {entry.sourceApp === 'companion' ? ' · Companion Synced' : ''}
                         {entry.billingStatus === 'invoiced' ? ' · Invoiced' : ''}
                       </span>
@@ -2091,6 +2275,8 @@ export function BillingFileDetail({
               </ul>
             )}
           </section>
+            );
+          })()}
 
           {/* Disbursement Entries (Chronological by Date) */}
           <section aria-labelledby="disbursement-entries-heading" className="border border-border bg-surface p-4 sm:p-5 space-y-3 cursor-card">

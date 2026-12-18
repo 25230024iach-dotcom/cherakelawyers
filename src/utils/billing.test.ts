@@ -8,6 +8,7 @@ import {
   buildKumulsoftWebhookPayload,
   buildWorkspaceBackupCsv,
   buildWorkspaceBackupJson,
+  calculateBookKeepingSummary,
   calculateCombinedTotal,
   calculateDueDateFromTerms,
   calculateEmployeesWipSummary,
@@ -27,12 +28,14 @@ import {
   getUnbilledEntries,
   hoursToSixMinuteUnits,
   isColourDisbursementType,
+  isExplicitFlatFeeEntry,
   isValidCalendarDate,
   matchDescriptionSuggestions,
   parseAndValidateBackupCsv,
   parseAndValidateBackupJson,
   parseNonNegativeNumberInput,
   parseRateInput,
+  recalculateTimeSheetEntriesByRate,
   searchBillingData,
   sixMinuteUnitsToHours,
   sortEntriesChronologically,
@@ -1186,6 +1189,106 @@ test('buildDescriptionPhraseIndex & matchDescriptionSuggestions isolate entryTyp
     matchDescriptionSuggestions(dispIndex, 'court').map((m) => m.phrase),
     ['National Court filing fee receipt']
   );
+});
+
+test('recalculateTimeSheetEntriesByRate updates unit-based timesheets while preserving flat-fee and disbursement entries', () => {
+  const entries: BillingFile['entries'] = [
+    {
+      id: 1,
+      fileId: 10,
+      entryType: 'timesheet',
+      date: '2026-03-01',
+      units: 3,
+      disbursementType: null,
+      disbursementSubOption: null,
+      description: 'Drafted affidavit',
+      amount: 180,
+      createdAt: '2026-03-01',
+      isFlatFee: false,
+    },
+    {
+      id: 2,
+      fileId: 10,
+      entryType: 'timesheet',
+      date: '2026-03-02',
+      units: 1,
+      disbursementType: null,
+      disbursementSubOption: null,
+      description: 'Fixed consultation fee',
+      amount: 500,
+      createdAt: '2026-03-02',
+      isFlatFee: true,
+    },
+    {
+      id: 3,
+      fileId: 10,
+      entryType: 'timesheet',
+      date: '2026-03-03',
+      units: 0,
+      disbursementType: null,
+      disbursementSubOption: null,
+      description: 'Legacy flat appearance fee',
+      amount: 350,
+      createdAt: '2026-03-03',
+    },
+    {
+      id: 4,
+      fileId: 10,
+      entryType: 'disbursement',
+      date: '2026-03-04',
+      units: 2,
+      disbursementType: 'Court Filing Fee',
+      disbursementSubOption: null,
+      description: 'Filing fee',
+      amount: 150,
+      createdAt: '2026-03-04',
+    },
+  ];
+
+  assert.equal(isExplicitFlatFeeEntry(entries[0]), false);
+  assert.equal(isExplicitFlatFeeEntry(entries[1]), true);
+  assert.equal(isExplicitFlatFeeEntry(entries[2]), true);
+  assert.equal(isExplicitFlatFeeEntry(entries[3]), false);
+
+  const updated = recalculateTimeSheetEntriesByRate(entries, 85);
+  assert.equal(updated[0].amount, 255); // 3 * 85
+  assert.equal(updated[1].amount, 500); // explicit flat fee preserved
+  assert.equal(updated[2].amount, 350); // 0-unit flat fee preserved
+  assert.equal(updated[3].amount, 150); // disbursement untouched
+  assert.equal(calculateFileTotal(updated), 1255);
+
+  const updatedAll = recalculateTimeSheetEntriesByRate(entries, 85, { includeFlatFee: true });
+  assert.equal(updatedAll[1].amount, 85);
+});
+
+test('calculateBookKeepingSummary computes totalPaid, remainingBalance, and paymentStatus accurately', () => {
+  assert.deepEqual(calculateBookKeepingSummary(5000, []), {
+    totalAgreedFee: 5000,
+    totalPaid: 0,
+    remainingBalance: 5000,
+    paymentStatus: 'Unpaid',
+  });
+
+  assert.deepEqual(calculateBookKeepingSummary(5000, [{ amount: 1500.25 }, { amount: 1000 }]), {
+    totalAgreedFee: 5000,
+    totalPaid: 2500.25,
+    remainingBalance: 2499.75,
+    paymentStatus: 'Partial',
+  });
+
+  assert.deepEqual(calculateBookKeepingSummary(5000, [{ amount: 3000 }, { amount: 2000 }]), {
+    totalAgreedFee: 5000,
+    totalPaid: 5000,
+    remainingBalance: 0,
+    paymentStatus: 'Paid in Full',
+  });
+
+  assert.deepEqual(calculateBookKeepingSummary(5000, [{ amount: 5500 }]), {
+    totalAgreedFee: 5000,
+    totalPaid: 5500,
+    remainingBalance: -500,
+    paymentStatus: 'Overpaid',
+  });
 });
 
 

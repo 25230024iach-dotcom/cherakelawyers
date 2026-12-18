@@ -104,6 +104,7 @@ interface BillingEntryRow {
   external_sync_id: string | null;
   employee_name: string;
   updated_at: string | null;
+  is_flat_fee?: number;
 }
 
 interface InvoiceRow {
@@ -138,6 +139,33 @@ interface InvoiceRow {
   sent_via: string;
   notes: string;
   created_at: string;
+}
+
+interface BookKeepingRecordRow {
+  id: number;
+  user_id: number;
+  client_name: string;
+  matter_reference: string;
+  phone: string;
+  email: string;
+  address: string;
+  total_agreed_fee: number;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface BookKeepingEntryRow {
+  id: number;
+  record_id: number;
+  user_id: number;
+  date: string;
+  receipt_reference: string;
+  payment_method: string;
+  amount: number;
+  notes: string;
+  created_at: string;
+  updated_at: string;
 }
 
 const dataDir = path.resolve(process.cwd(), 'data');
@@ -233,6 +261,33 @@ db.exec(`
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS bookkeeping_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    client_name TEXT NOT NULL,
+    matter_reference TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    total_agreed_fee REAL NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS bookkeeping_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id INTEGER NOT NULL REFERENCES bookkeeping_records(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    receipt_reference TEXT NOT NULL DEFAULT '',
+    payment_method TEXT NOT NULL DEFAULT 'Bank Transfer',
+    amount REAL NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 function ensureColumn(tableName: string, columnName: string, definition: string): void {
@@ -265,6 +320,7 @@ ensureColumn('billing_entries', 'source_app', "TEXT NOT NULL DEFAULT 'web'");
 ensureColumn('billing_entries', 'external_sync_id', 'TEXT');
 ensureColumn('billing_entries', 'employee_name', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('billing_entries', 'updated_at', 'TEXT');
+ensureColumn('billing_entries', 'is_flat_fee', 'INTEGER NOT NULL DEFAULT 0');
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -476,6 +532,7 @@ function formatEntryRow(row: BillingEntryRow) {
     externalSyncId: row.external_sync_id ?? null,
     employeeName: row.employee_name ?? '',
     updatedAt: row.updated_at ?? row.created_at,
+    isFlatFee: Boolean(row.is_flat_fee ?? 0),
   };
 }
 
@@ -567,7 +624,7 @@ function getUserBillingFiles(userId: number) {
       `SELECT id, file_id, user_id, entry_type, date, units, disbursement_type,
               disbursement_sub_option, description, amount, created_at,
               billing_status, invoice_id, receipt_ref, source_app, external_sync_id,
-              employee_name, updated_at
+              employee_name, updated_at, is_flat_fee
        FROM billing_entries
        WHERE user_id = ?
        ORDER BY date ASC, id ASC`
@@ -582,6 +639,70 @@ function getUserBillingFiles(userId: number) {
   }
 
   return files.map((file) => formatFileRow(file, entriesByFile.get(file.id) ?? []));
+}
+
+function formatBookKeepingEntryRow(row: BookKeepingEntryRow) {
+  return {
+    id: row.id,
+    recordId: row.record_id,
+    date: row.date,
+    receiptReference: row.receipt_reference ?? '',
+    paymentMethod: row.payment_method || 'Bank Transfer',
+    amount: roundCurrency(row.amount),
+    notes: row.notes ?? '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function formatBookKeepingRecordRow(
+  row: BookKeepingRecordRow,
+  entries: ReturnType<typeof formatBookKeepingEntryRow>[]
+) {
+  return {
+    id: row.id,
+    clientName: row.client_name,
+    matterReference: row.matter_reference ?? '',
+    phone: row.phone ?? '',
+    email: row.email ?? '',
+    address: row.address ?? '',
+    totalAgreedFee: roundCurrency(row.total_agreed_fee),
+    notes: row.notes ?? '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    entries,
+  };
+}
+
+function getUserBookKeepingRecords(userId: number) {
+  const records = db
+    .prepare(
+      `SELECT id, user_id, client_name, matter_reference, phone, email, address,
+              total_agreed_fee, notes, created_at, updated_at
+       FROM bookkeeping_records
+       WHERE user_id = ?
+       ORDER BY id DESC`
+    )
+    .all(userId) as unknown as BookKeepingRecordRow[];
+
+  const entries = db
+    .prepare(
+      `SELECT id, record_id, user_id, date, receipt_reference, payment_method,
+              amount, notes, created_at, updated_at
+       FROM bookkeeping_entries
+       WHERE user_id = ?
+       ORDER BY date ASC, id ASC`
+    )
+    .all(userId) as unknown as BookKeepingEntryRow[];
+
+  const entriesByRecord = new Map<number, ReturnType<typeof formatBookKeepingEntryRow>[]>();
+  for (const entry of entries) {
+    const list = entriesByRecord.get(entry.record_id) ?? [];
+    list.push(formatBookKeepingEntryRow(entry));
+    entriesByRecord.set(entry.record_id, list);
+  }
+
+  return records.map((rec) => formatBookKeepingRecordRow(rec, entriesByRecord.get(rec.id) ?? []));
 }
 
 function getUserClients(userId: number) {
@@ -1190,32 +1311,72 @@ async function startServer() {
     const isActive =
       req.body?.isActive !== undefined ? (req.body.isActive ? 1 : 0) : existing.is_active;
 
-    db.prepare(
-      `UPDATE billing_files
-       SET title = ?, fixed_unit_rate = ?, client_id = ?, client_name = ?, client_address = ?,
-           client_email = ?, client_phone = ?, court_reference = ?, opposing_party = ?,
-           fee_arrangement = ?, gst_applicable = ?, gst_rate = ?, payment_terms = ?,
-           retainer_balance = ?, is_active = ?
-       WHERE id = ? AND user_id = ?`
-    ).run(
-      title,
-      fixedUnitRate,
-      clientId,
-      clientName,
-      clientAddress,
-      clientEmail,
-      clientPhone,
-      courtReference,
-      opposingParty,
-      feeArrangement,
-      gstApplicable,
-      gstRate,
-      paymentTerms,
-      retainerBalance,
-      isActive,
-      fileId,
-      req.user!.id
-    );
+    const recalculateTimeSheetEntries = req.body?.recalculateTimeSheetEntries === true;
+    const includeFlatFeeEntries = req.body?.includeFlatFeeEntries === true;
+
+    db.exec('BEGIN');
+    try {
+      db.prepare(
+        `UPDATE billing_files
+         SET title = ?, fixed_unit_rate = ?, client_id = ?, client_name = ?, client_address = ?,
+             client_email = ?, client_phone = ?, court_reference = ?, opposing_party = ?,
+             fee_arrangement = ?, gst_applicable = ?, gst_rate = ?, payment_terms = ?,
+             retainer_balance = ?, is_active = ?
+         WHERE id = ? AND user_id = ?`
+      ).run(
+        title,
+        fixedUnitRate,
+        clientId,
+        clientName,
+        clientAddress,
+        clientEmail,
+        clientPhone,
+        courtReference,
+        opposingParty,
+        feeArrangement,
+        gstApplicable,
+        gstRate,
+        paymentTerms,
+        retainerBalance,
+        isActive,
+        fileId,
+        req.user!.id
+      );
+
+      if (recalculateTimeSheetEntries) {
+        const tsRows = db
+          .prepare(
+            `SELECT id, units, amount, is_flat_fee
+             FROM billing_entries
+             WHERE file_id = ? AND user_id = ? AND entry_type = 'timesheet'`
+          )
+          .all(fileId, req.user!.id) as unknown as Array<{
+          id: number;
+          units: number;
+          amount: number;
+          is_flat_fee: number;
+        }>;
+        const nowIso = new Date().toISOString();
+        const updateTsStmt = db.prepare(
+          `UPDATE billing_entries
+           SET amount = ?, is_flat_fee = ?, updated_at = ?
+           WHERE id = ? AND user_id = ?`
+        );
+        for (const row of tsRows) {
+          const isFlat = Boolean(row.is_flat_fee) || (row.units === 0 && row.amount > 0);
+          if (!includeFlatFeeEntries && isFlat) {
+            continue;
+          }
+          const nextAmount = roundCurrency(row.units * fixedUnitRate);
+          updateTsStmt.run(nextAmount, 0, nowIso, row.id, req.user!.id);
+        }
+      }
+
+      db.exec('COMMIT');
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
+    }
 
     const updatedFile = db
       .prepare('SELECT * FROM billing_files WHERE id = ?')
@@ -1372,14 +1533,15 @@ async function startServer() {
         : 'web';
     const externalSyncId = sanitizeShortText(req.body?.externalSyncId, 120) || null;
     const employeeName = sanitizeShortText(req.body?.employeeName, 120);
+    const isFlatFee = req.body?.isFlatFee === true ? 1 : 0;
     const createdAt = new Date().toISOString();
 
     const result = db
       .prepare(
         `INSERT INTO billing_entries
          (file_id, user_id, entry_type, date, units, disbursement_type, disbursement_sub_option,
-          description, amount, created_at, billing_status, invoice_id, receipt_ref, source_app, external_sync_id, employee_name, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
+          description, amount, created_at, billing_status, invoice_id, receipt_ref, source_app, external_sync_id, employee_name, updated_at, is_flat_fee)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         fileId,
@@ -1397,7 +1559,8 @@ async function startServer() {
         sourceApp,
         externalSyncId,
         employeeName,
-        createdAt
+        createdAt,
+        isFlatFee
       );
 
     const inserted = db
@@ -1416,7 +1579,7 @@ async function startServer() {
 
     const existing = db
       .prepare(
-        `SELECT e.id, e.file_id, e.entry_type, e.billing_status, e.receipt_ref, e.source_app, e.employee_name, f.fixed_unit_rate
+        `SELECT e.id, e.file_id, e.entry_type, e.billing_status, e.receipt_ref, e.source_app, e.employee_name, e.is_flat_fee, f.fixed_unit_rate
          FROM billing_entries e
          JOIN billing_files f ON f.id = e.file_id
          WHERE e.id = ? AND e.user_id = ?`
@@ -1430,6 +1593,7 @@ async function startServer() {
           receipt_ref: string;
           source_app: 'web' | 'companion';
           employee_name: string;
+          is_flat_fee: number;
           fixed_unit_rate: number;
         }
       | undefined;
@@ -1509,12 +1673,18 @@ async function startServer() {
       req.body?.employeeName !== undefined
         ? sanitizeShortText(req.body.employeeName, 120)
         : existing.employee_name;
+    const isFlatFee =
+      req.body?.isFlatFee !== undefined
+        ? req.body.isFlatFee === true
+          ? 1
+          : 0
+        : existing.is_flat_fee;
     const updatedAt = new Date().toISOString();
 
     db.prepare(
       `UPDATE billing_entries
        SET date = ?, units = ?, disbursement_type = ?, disbursement_sub_option = ?,
-           description = ?, amount = ?, receipt_ref = ?, billing_status = ?, employee_name = ?, updated_at = ?
+           description = ?, amount = ?, receipt_ref = ?, billing_status = ?, employee_name = ?, updated_at = ?, is_flat_fee = ?
        WHERE id = ? AND user_id = ?`
     ).run(
       date,
@@ -1527,6 +1697,7 @@ async function startServer() {
       billingStatus,
       employeeName,
       updatedAt,
+      isFlatFee,
       entryId,
       req.user!.id
     );
@@ -2162,6 +2333,7 @@ async function startServer() {
             externalSyncId: sanitizeShortText(e.externalSyncId, 120) || null,
             employeeName: sanitizeShortText(e.employeeName, 120),
             updatedAt: typeof e.updatedAt === 'string' && e.updatedAt ? e.updatedAt : nowIso,
+            isFlatFee: e.isFlatFee === true ? 1 : 0,
           };
         });
 
@@ -2396,8 +2568,8 @@ async function startServer() {
         const insertEntryStmt = db.prepare(
           `INSERT INTO billing_entries
            (file_id, user_id, entry_type, date, units, disbursement_type, disbursement_sub_option,
-            description, amount, created_at, billing_status, invoice_id, receipt_ref, source_app, external_sync_id, employee_name, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            description, amount, created_at, billing_status, invoice_id, receipt_ref, source_app, external_sync_id, employee_name, updated_at, is_flat_fee)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const f of validatedFiles) {
           const newFileId = fileIdMap.get(f.oldId)!;
@@ -2421,7 +2593,8 @@ async function startServer() {
               e.sourceApp,
               e.externalSyncId,
               e.employeeName,
-              e.updatedAt
+              e.updatedAt,
+              e.isFlatFee
             );
           }
         }
@@ -2442,6 +2615,250 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Unable to restore backup payload.',
       });
     }
+  });
+
+  // Book-Keeping routes
+  app.get('/api/bookkeeping', requireAuth, (req: AuthedRequest, res: Response) => {
+    res.json({ records: getUserBookKeepingRecords(req.user!.id) });
+  });
+
+  app.post('/api/bookkeeping', requireAuth, (req: AuthedRequest, res: Response) => {
+    const clientName = sanitizeShortText(req.body?.clientName, 160);
+    if (!clientName) {
+      res.status(400).json({ error: 'Client Name is required.' });
+      return;
+    }
+    const rawFee = Number(req.body?.totalAgreedFee ?? 0);
+    if (!Number.isFinite(rawFee) || rawFee < 0) {
+      res.status(400).json({ error: 'Total Agreed Fee must be a valid non-negative number.' });
+      return;
+    }
+    const totalAgreedFee = roundCurrency(rawFee);
+    const matterReference = sanitizeShortText(req.body?.matterReference, 160);
+    const phone = sanitizeShortText(req.body?.phone, 60);
+    const email = sanitizeShortText(req.body?.email, 160);
+    const address = sanitizeShortText(req.body?.address, 300);
+    const notes = sanitizeShortText(req.body?.notes, 1000);
+    const nowIso = new Date().toISOString();
+
+    const result = db
+      .prepare(
+        `INSERT INTO bookkeeping_records
+         (user_id, client_name, matter_reference, phone, email, address, total_agreed_fee, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        req.user!.id,
+        clientName,
+        matterReference,
+        phone,
+        email,
+        address,
+        totalAgreedFee,
+        notes,
+        nowIso,
+        nowIso
+      );
+
+    const inserted = db
+      .prepare('SELECT * FROM bookkeeping_records WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as unknown as BookKeepingRecordRow;
+
+    res.status(201).json({ record: formatBookKeepingRecordRow(inserted, []) });
+  });
+
+  app.put('/api/bookkeeping/:recordId', requireAuth, (req: AuthedRequest, res: Response) => {
+    const recordId = Number(req.params.recordId);
+    if (!Number.isInteger(recordId) || recordId <= 0) {
+      res.status(400).json({ error: 'Invalid Book-Keeping record ID.' });
+      return;
+    }
+    const existing = db
+      .prepare('SELECT * FROM bookkeeping_records WHERE id = ? AND user_id = ?')
+      .get(recordId, req.user!.id) as unknown as BookKeepingRecordRow | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Book-Keeping record not found.' });
+      return;
+    }
+
+    const clientName = sanitizeShortText(req.body?.clientName, 160);
+    if (!clientName) {
+      res.status(400).json({ error: 'Client Name is required.' });
+      return;
+    }
+    const rawFee = Number(req.body?.totalAgreedFee ?? existing.total_agreed_fee);
+    if (!Number.isFinite(rawFee) || rawFee < 0) {
+      res.status(400).json({ error: 'Total Agreed Fee must be a valid non-negative number.' });
+      return;
+    }
+    const totalAgreedFee = roundCurrency(rawFee);
+    const matterReference = sanitizeShortText(req.body?.matterReference, 160);
+    const phone = sanitizeShortText(req.body?.phone, 60);
+    const email = sanitizeShortText(req.body?.email, 160);
+    const address = sanitizeShortText(req.body?.address, 300);
+    const notes = sanitizeShortText(req.body?.notes, 1000);
+    const updatedAt = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE bookkeeping_records
+       SET client_name = ?, matter_reference = ?, phone = ?, email = ?, address = ?,
+           total_agreed_fee = ?, notes = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`
+    ).run(
+      clientName,
+      matterReference,
+      phone,
+      email,
+      address,
+      totalAgreedFee,
+      notes,
+      updatedAt,
+      recordId,
+      req.user!.id
+    );
+
+    const updated = db
+      .prepare('SELECT * FROM bookkeeping_records WHERE id = ?')
+      .get(recordId) as unknown as BookKeepingRecordRow;
+    const entryRows = db
+      .prepare(
+        'SELECT * FROM bookkeeping_entries WHERE record_id = ? AND user_id = ? ORDER BY date ASC, id ASC'
+      )
+      .all(recordId, req.user!.id) as unknown as BookKeepingEntryRow[];
+
+    res.json({
+      record: formatBookKeepingRecordRow(updated, entryRows.map(formatBookKeepingEntryRow)),
+    });
+  });
+
+  app.delete('/api/bookkeeping/:recordId', requireAuth, (req: AuthedRequest, res: Response) => {
+    const recordId = Number(req.params.recordId);
+    if (!Number.isInteger(recordId) || recordId <= 0) {
+      res.status(400).json({ error: 'Invalid Book-Keeping record ID.' });
+      return;
+    }
+    const info = db
+      .prepare('DELETE FROM bookkeeping_records WHERE id = ? AND user_id = ?')
+      .run(recordId, req.user!.id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Book-Keeping record not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/bookkeeping/:recordId/entries', requireAuth, (req: AuthedRequest, res: Response) => {
+    const recordId = Number(req.params.recordId);
+    if (!Number.isInteger(recordId) || recordId <= 0) {
+      res.status(400).json({ error: 'Invalid Book-Keeping record ID.' });
+      return;
+    }
+    const rec = db
+      .prepare('SELECT id FROM bookkeeping_records WHERE id = ? AND user_id = ?')
+      .get(recordId, req.user!.id) as { id: number } | undefined;
+    if (!rec) {
+      res.status(404).json({ error: 'Book-Keeping record not found.' });
+      return;
+    }
+
+    const date = req.body?.date;
+    if (!isValidIsoDate(date)) {
+      res.status(400).json({ error: 'A valid payment date (YYYY-MM-DD) is required.' });
+      return;
+    }
+    const rawAmount = Number(req.body?.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+      res.status(400).json({ error: 'Installment / Deposit amount must be greater than zero.' });
+      return;
+    }
+    const amount = roundCurrency(rawAmount);
+    const receiptReference = sanitizeShortText(req.body?.receiptReference, 160);
+    const paymentMethod = sanitizeShortText(req.body?.paymentMethod, 80) || 'Bank Transfer';
+    const notes = sanitizeShortText(req.body?.notes, 500);
+    const nowIso = new Date().toISOString();
+
+    const result = db
+      .prepare(
+        `INSERT INTO bookkeeping_entries
+         (record_id, user_id, date, receipt_reference, payment_method, amount, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        recordId,
+        req.user!.id,
+        date,
+        receiptReference,
+        paymentMethod,
+        amount,
+        notes,
+        nowIso,
+        nowIso
+      );
+
+    const inserted = db
+      .prepare('SELECT * FROM bookkeeping_entries WHERE id = ?')
+      .get(Number(result.lastInsertRowid)) as unknown as BookKeepingEntryRow;
+
+    res.status(201).json({ entry: formatBookKeepingEntryRow(inserted) });
+  });
+
+  app.put('/api/bookkeeping/entries/:entryId', requireAuth, (req: AuthedRequest, res: Response) => {
+    const entryId = Number(req.params.entryId);
+    if (!Number.isInteger(entryId) || entryId <= 0) {
+      res.status(400).json({ error: 'Invalid Book-Keeping entry ID.' });
+      return;
+    }
+    const existing = db
+      .prepare('SELECT * FROM bookkeeping_entries WHERE id = ? AND user_id = ?')
+      .get(entryId, req.user!.id) as unknown as BookKeepingEntryRow | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Book-Keeping entry not found.' });
+      return;
+    }
+
+    const date = req.body?.date;
+    if (!isValidIsoDate(date)) {
+      res.status(400).json({ error: 'A valid payment date (YYYY-MM-DD) is required.' });
+      return;
+    }
+    const rawAmount = Number(req.body?.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0) {
+      res.status(400).json({ error: 'Installment / Deposit amount must be greater than zero.' });
+      return;
+    }
+    const amount = roundCurrency(rawAmount);
+    const receiptReference = sanitizeShortText(req.body?.receiptReference, 160);
+    const paymentMethod = sanitizeShortText(req.body?.paymentMethod, 80) || 'Bank Transfer';
+    const notes = sanitizeShortText(req.body?.notes, 500);
+    const updatedAt = new Date().toISOString();
+
+    db.prepare(
+      `UPDATE bookkeeping_entries
+       SET date = ?, receipt_reference = ?, payment_method = ?, amount = ?, notes = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`
+    ).run(date, receiptReference, paymentMethod, amount, notes, updatedAt, entryId, req.user!.id);
+
+    const updated = db
+      .prepare('SELECT * FROM bookkeeping_entries WHERE id = ?')
+      .get(entryId) as unknown as BookKeepingEntryRow;
+
+    res.json({ entry: formatBookKeepingEntryRow(updated) });
+  });
+
+  app.delete('/api/bookkeeping/entries/:entryId', requireAuth, (req: AuthedRequest, res: Response) => {
+    const entryId = Number(req.params.entryId);
+    if (!Number.isInteger(entryId) || entryId <= 0) {
+      res.status(400).json({ error: 'Invalid Book-Keeping entry ID.' });
+      return;
+    }
+    const info = db
+      .prepare('DELETE FROM bookkeeping_entries WHERE id = ? AND user_id = ?')
+      .run(entryId, req.user!.id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Book-Keeping entry not found.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   if (process.env.NODE_ENV === 'production') {

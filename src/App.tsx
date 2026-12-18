@@ -10,6 +10,7 @@ import {
 import { ChevronDown } from 'lucide-react';
 import {
   fetchBillingFiles,
+  fetchBookKeepingRecords,
   fetchClients,
   fetchInvoices,
   getCurrentUser,
@@ -18,12 +19,14 @@ import {
 } from './api/client';
 import { AuthPage } from './components/AuthPage';
 import { BillingWorkspace } from './components/BillingWorkspace';
+import { BookKeepingView } from './components/BookKeepingView';
 import { JusticeScaleWatermark } from './components/JusticeScaleWatermark';
 import { MinimalTotalView } from './components/MinimalTotalView';
 import {
   calculateCombinedTotal,
   type BillingEntry,
   type BillingFile,
+  type BookKeepingRecord,
   type ClientProfile,
   type InvoiceRecord,
 } from './utils/billing';
@@ -234,6 +237,8 @@ export default function App() {
   const [files, setFiles] = useState<BillingFile[]>([]);
   const [clients, setClients] = useState<ClientProfile[]>([]);
   const [invoices, setInvoices] = useState<InvoiceRecord[]>([]);
+  const [bookKeepingRecords, setBookKeepingRecords] = useState<BookKeepingRecord[]>([]);
+  const [bookKeepingActive, setBookKeepingActive] = useState(false);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [persistenceError, setPersistenceError] = useState<string | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(() => getLastStorageError());
@@ -413,14 +418,16 @@ export default function App() {
   const reloadWorkspaceData = useCallback(async () => {
     setPersistenceError(null);
     try {
-      const [loadedFiles, loadedClients, loadedInvoices] = await Promise.all([
+      const [loadedFiles, loadedClients, loadedInvoices, loadedBookKeeping] = await Promise.all([
         fetchBillingFiles(),
         fetchClients(),
         fetchInvoices(),
+        fetchBookKeepingRecords(),
       ]);
       setFiles(loadedFiles);
       setClients(loadedClients);
       setInvoices(loadedInvoices);
+      setBookKeepingRecords(loadedBookKeeping);
     } catch (err) {
       setPersistenceError(
         err instanceof Error
@@ -436,6 +443,8 @@ export default function App() {
       setFiles([]);
       setClients([]);
       setInvoices([]);
+      setBookKeepingRecords([]);
+      setBookKeepingActive(false);
       setSelectedFileId(null);
       setPersistenceError(null);
       return;
@@ -443,12 +452,18 @@ export default function App() {
     let active = true;
     setLoadingFiles(true);
     setPersistenceError(null);
-    Promise.all([fetchBillingFiles(), fetchClients(), fetchInvoices()])
-      .then(([loadedFiles, loadedClients, loadedInvoices]) => {
+    Promise.all([
+      fetchBillingFiles(),
+      fetchClients(),
+      fetchInvoices(),
+      fetchBookKeepingRecords(),
+    ])
+      .then(([loadedFiles, loadedClients, loadedInvoices, loadedBookKeeping]) => {
         if (active) {
           setFiles(loadedFiles);
           setClients(loadedClients);
           setInvoices(loadedInvoices);
+          setBookKeepingRecords(loadedBookKeeping);
           setLoadingFiles(false);
         }
       })
@@ -488,6 +503,8 @@ export default function App() {
     setFiles([]);
     setClients([]);
     setInvoices([]);
+    setBookKeepingRecords([]);
+    setBookKeepingActive(false);
     setSelectedFileId(null);
     setActiveTab('Billing');
     setActiveView('billing');
@@ -623,9 +640,10 @@ export default function App() {
         <nav aria-label="Primary navigation" className="w-full px-4 sm:px-6 lg:px-8 flex flex-wrap gap-2 pb-3">
           {(['Billing', 'Amount', 'Transactions'] as NavTab[]).map((tab) => {
             const isActive =
-              tab === 'Billing'
+              !bookKeepingActive &&
+              (tab === 'Billing'
                 ? activeTab === 'Billing' && activeView === 'billing'
-                : activeTab === tab;
+                : activeTab === tab);
             return (
               <button
                 key={tab}
@@ -633,14 +651,16 @@ export default function App() {
                 aria-current={isActive ? 'page' : undefined}
                 onClick={() => {
                   const alreadyOnTarget =
-                    tab === 'Billing'
+                    !bookKeepingActive &&
+                    (tab === 'Billing'
                       ? activeTab === 'Billing' && activeView === 'billing' && selectedFileId === null
-                      : activeTab === tab;
+                      : activeTab === tab);
                   if (alreadyOnTarget) {
                     setShortcutsOpen(false);
                     return;
                   }
                   runWithUnsavedGuard(() => {
+                    setBookKeepingActive(false);
                     setActiveTab(tab);
                     setShortcutsOpen(false);
                     if (tab === 'Billing') {
@@ -665,8 +685,9 @@ export default function App() {
           className="w-full px-4 sm:px-6 lg:px-8 flex flex-wrap items-center gap-2 py-2.5 border-t border-border"
         >
           {(() => {
-            const activeShortcut =
-              activeTab === 'Billing' && selectedFileId === null
+            const activeShortcut = bookKeepingActive
+              ? { label: 'Book-Keeping' }
+              : activeTab === 'Billing' && selectedFileId === null
                 ? KUMULSOFT_SHORTCUT_BUTTONS.find((item) => item.type === activeView)
                 : undefined;
             return (
@@ -699,6 +720,7 @@ export default function App() {
                   >
                     {KUMULSOFT_SHORTCUT_BUTTONS.map((item) => {
                       const isSelected =
+                        !bookKeepingActive &&
                         activeTab === 'Billing' &&
                         activeView === item.type &&
                         selectedFileId === null;
@@ -712,6 +734,7 @@ export default function App() {
                             setShortcutsOpen(false);
                             if (isSelected) return;
                             runWithUnsavedGuard(() => {
+                              setBookKeepingActive(false);
                               setActiveTab('Billing');
                               setActiveView(item.type);
                               setSelectedFileId(null);
@@ -728,6 +751,25 @@ export default function App() {
                         </button>
                       );
                     })}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-current={bookKeepingActive ? 'page' : undefined}
+                      onClick={() => {
+                        setShortcutsOpen(false);
+                        if (bookKeepingActive) return;
+                        runWithUnsavedGuard(() => {
+                          setBookKeepingActive(true);
+                        });
+                      }}
+                      className={`w-full text-left px-3.5 py-2 text-xs sm:text-sm font-medium cursor-pointer ${
+                        bookKeepingActive
+                          ? 'bg-accent text-accent-ink hover:bg-accent-hover'
+                          : 'text-ink hover:bg-row-alt'
+                      }`}
+                    >
+                      Book-Keeping
+                    </button>
                   </div>
                 )}
               </div>
@@ -774,14 +816,24 @@ export default function App() {
         ) : (
           <ErrorBoundary
             title="Unable to render active workspace view."
-            resetKey={`${activeTab}-${activeView}-${selectedFileId ?? 'none'}`}
+            resetKey={`${bookKeepingActive ? 'book-keeping' : activeTab}-${activeView}-${selectedFileId ?? 'none'}`}
             onReset={() => {
+              setBookKeepingActive(false);
               setSelectedFileId(null);
               setActiveTab('Billing');
               setActiveView('billing');
             }}
           >
-            {activeTab === 'Billing' ? (
+            {bookKeepingActive ? (
+              <BookKeepingView
+                records={bookKeepingRecords}
+                files={files}
+                clients={clients}
+                accountName={user.accountName}
+                onRecordsChange={setBookKeepingRecords}
+                onDirtyChange={setHasUnsavedChanges}
+              />
+            ) : activeTab === 'Billing' ? (
               <BillingWorkspace
                 files={files}
                 clients={clients}

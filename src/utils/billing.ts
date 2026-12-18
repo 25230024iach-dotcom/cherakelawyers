@@ -155,6 +155,7 @@ export interface BillingEntry {
   externalSyncId?: string | null;
   employeeName?: string;
   updatedAt?: string;
+  isFlatFee?: boolean;
 }
 
 export interface BillingFile {
@@ -238,6 +239,41 @@ export interface InvoiceTotalsBreakdown {
   retainerApplied: number;
   balanceDue: number;
   remainingRetainer: number;
+}
+
+export type BookKeepingPaymentStatus = 'Paid in Full' | 'Overpaid' | 'Partial' | 'Unpaid';
+
+export interface BookKeepingEntry {
+  id: number;
+  recordId: number;
+  date: string;
+  receiptReference: string;
+  paymentMethod: string;
+  amount: number;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BookKeepingRecord {
+  id: number;
+  clientName: string;
+  matterReference: string;
+  phone: string;
+  email: string;
+  address: string;
+  totalAgreedFee: number;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+  entries: BookKeepingEntry[];
+}
+
+export interface BookKeepingSummary {
+  totalAgreedFee: number;
+  totalPaid: number;
+  remainingBalance: number;
+  paymentStatus: BookKeepingPaymentStatus;
 }
 
 export function roundMoney(value: number): number {
@@ -340,6 +376,54 @@ export function deriveUnitRateFromEntry(
     return roundMoney(amount / units);
   }
   return roundMoney(Number.isFinite(fallbackRate) && fallbackRate >= 0 ? fallbackRate : 0);
+}
+
+export function isExplicitFlatFeeEntry(entry: BillingEntry): boolean {
+  return Boolean(entry.isFlatFee) || (entry.entryType === 'timesheet' && entry.units === 0 && entry.amount > 0);
+}
+
+export function recalculateTimeSheetEntriesByRate(
+  entries: readonly BillingEntry[],
+  newUnitRate: number,
+  options?: { includeFlatFee?: boolean }
+): BillingEntry[] {
+  const safeRate = roundMoney(Number.isFinite(newUnitRate) && newUnitRate >= 0 ? newUnitRate : 0);
+  const includeFlatFee = Boolean(options?.includeFlatFee);
+  return entries.map((entry) => {
+    if (entry.entryType !== 'timesheet') return entry;
+    if (!includeFlatFee && isExplicitFlatFeeEntry(entry)) return entry;
+    return {
+      ...entry,
+      amount: calculateRateAmount(entry.units, safeRate),
+    };
+  });
+}
+
+export function calculateBookKeepingSummary(
+  totalAgreedFee: number,
+  entries: readonly Pick<BookKeepingEntry, 'amount'>[]
+): BookKeepingSummary {
+  const agreed = roundMoney(Number.isFinite(totalAgreedFee) && totalAgreedFee >= 0 ? totalAgreedFee : 0);
+  const totalPaid = roundMoney(
+    entries.reduce((sum, item) => sum + (Number.isFinite(item.amount) && item.amount >= 0 ? item.amount : 0), 0)
+  );
+  const remainingBalance = roundMoney(agreed - totalPaid);
+  let paymentStatus: BookKeepingPaymentStatus = 'Unpaid';
+  if (agreed === 0 && totalPaid === 0) {
+    paymentStatus = 'Unpaid';
+  } else if (totalPaid > agreed && agreed > 0) {
+    paymentStatus = 'Overpaid';
+  } else if (totalPaid >= agreed && totalPaid > 0) {
+    paymentStatus = 'Paid in Full';
+  } else if (totalPaid > 0) {
+    paymentStatus = 'Partial';
+  }
+  return {
+    totalAgreedFee: agreed,
+    totalPaid,
+    remainingBalance,
+    paymentStatus,
+  };
 }
 
 export function calculateInvoiceBreakdown(params: {
@@ -1450,6 +1534,7 @@ export function validateBackupPayloadObject(raw: unknown): WorkspaceBackupPayloa
         externalSyncId: typeof e.externalSyncId === 'string' ? e.externalSyncId : null,
         employeeName: typeof e.employeeName === 'string' ? e.employeeName : '',
         updatedAt: typeof e.updatedAt === 'string' ? e.updatedAt : undefined,
+        isFlatFee: Boolean(e.isFlatFee),
       };
     });
 

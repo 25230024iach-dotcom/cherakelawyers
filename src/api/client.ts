@@ -62,6 +62,8 @@ export interface MatterUpdatePayload {
   paymentTerms?: string;
   retainerBalance?: number;
   isActive?: boolean;
+  recalculateTimeSheetEntries?: boolean;
+  includeFlatFeeEntries?: boolean;
 }
 
 export interface CreateInvoicePayload {
@@ -336,6 +338,96 @@ export async function restoreWorkspaceBackup(payload: {
   return apiFetch('/api/backup/restore', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export interface BookKeepingRecordPayload {
+  clientName: string;
+  matterReference: string;
+  phone: string;
+  email: string;
+  address: string;
+  totalAgreedFee: number;
+  notes: string;
+}
+
+export interface BookKeepingEntryPayload {
+  date: string;
+  receiptReference: string;
+  paymentMethod: string;
+  amount: number;
+  notes: string;
+}
+
+export async function fetchBookKeepingRecords(): Promise<
+  import('../utils/billing').BookKeepingRecord[]
+> {
+  const data = await apiFetch<{
+    records: import('../utils/billing').BookKeepingRecord[];
+  }>('/api/bookkeeping');
+  return data.records;
+}
+
+export async function createBookKeepingRecord(
+  payload: BookKeepingRecordPayload
+): Promise<import('../utils/billing').BookKeepingRecord> {
+  const data = await apiFetch<{
+    record: import('../utils/billing').BookKeepingRecord;
+  }>('/api/bookkeeping', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return data.record;
+}
+
+export async function updateBookKeepingRecord(
+  recordId: number,
+  payload: BookKeepingRecordPayload
+): Promise<import('../utils/billing').BookKeepingRecord> {
+  const data = await apiFetch<{
+    record: import('../utils/billing').BookKeepingRecord;
+  }>(`/api/bookkeeping/${recordId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  return data.record;
+}
+
+export async function deleteBookKeepingRecord(recordId: number): Promise<void> {
+  await apiFetch<{ ok: boolean }>(`/api/bookkeeping/${recordId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function createBookKeepingEntry(
+  recordId: number,
+  payload: BookKeepingEntryPayload
+): Promise<import('../utils/billing').BookKeepingEntry> {
+  const data = await apiFetch<{
+    entry: import('../utils/billing').BookKeepingEntry;
+  }>(`/api/bookkeeping/${recordId}/entries`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return data.entry;
+}
+
+export async function updateBookKeepingEntry(
+  entryId: number,
+  payload: BookKeepingEntryPayload
+): Promise<import('../utils/billing').BookKeepingEntry> {
+  const data = await apiFetch<{
+    entry: import('../utils/billing').BookKeepingEntry;
+  }>(`/api/bookkeeping/entries/${entryId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+  return data.entry;
+}
+
+export async function deleteBookKeepingEntry(entryId: number): Promise<void> {
+  await apiFetch<{ ok: boolean }>(`/api/bookkeeping/entries/${entryId}`, {
+    method: 'DELETE',
   });
 }
 
